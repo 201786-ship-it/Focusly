@@ -18,7 +18,9 @@ import time
 from datetime import date, datetime, timedelta
 
 import pandas as pd
+import requests
 import streamlit as st
+from bs4 import BeautifulSoup
 
 # ============================================================
 # PAGE + STYLE
@@ -291,6 +293,123 @@ def load_sample_usage(user_id):
 
 
 # ============================================================
+# SYLLABUS LOOKUP
+# ============================================================
+
+SYLLABUS_WORDS = ("syllabus", "curricul", "academic", "course structure", "scheme of study")
+TOPIC_LINE = re.compile(
+    r"^\s*(chapter|unit|lesson|topic|module|part)\s*[-:.]?\s*\d+", re.IGNORECASE
+)
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; FOCUSLY/1.0; school project)",
+    "Accept": "text/html,application/pdf,*/*",
+}
+MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024
+
+
+def _pdf_text(content):
+    """Text out of a PDF, or an empty string if it cannot be read."""
+    try:
+        import io
+
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(content))
+        pages = [page.extract_text() or "" for page in reader.pages[:25]]
+        return "\n".join(pages)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _get(url, timeout=12):
+    response = requests.get(url, headers=BROWSER_HEADERS, timeout=timeout)
+    response.raise_for_status()
+    if len(response.content) > MAX_DOWNLOAD_BYTES:
+        raise ValueError("That file is too large to read")
+    return response
+
+
+def fetch_syllabus(url):
+    """Open a school website and try to pull out its syllabus.
+
+    Returns (text, message). text is "" when nothing usable was found, and the
+    message always says what happened so the page can explain itself.
+    """
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+
+    try:
+        page = _get(url)
+    except Exception as exc:  # noqa: BLE001
+        return "", f"Could not open that website ({type(exc).__name__})."
+
+    if "pdf" in page.headers.get("Content-Type", "").lower():
+        text = _pdf_text(page.content)
+        return (text, "Read the PDF you linked to.") if text.strip() else (
+            "", "That PDF has no readable text - it may be a scan.")
+
+    soup = BeautifulSoup(page.text, "html.parser")
+    for tag in soup(["script", "style", "nav", "footer"]):
+        tag.decompose()
+
+    candidates = []
+    for link in soup.find_all("a", href=True):
+        label = (link.get_text(" ", strip=True) + " " + link["href"]).lower()
+        if any(word in label for word in SYLLABUS_WORDS):
+            candidates.append(requests.compat.urljoin(url, link["href"]))
+
+    collected = []
+    for candidate in candidates[:3]:
+        try:
+            item = _get(candidate)
+        except Exception:  # noqa: BLE001
+            continue
+        if "pdf" in item.headers.get("Content-Type", "").lower():
+            collected.append(_pdf_text(item.content))
+        else:
+            inner = BeautifulSoup(item.text, "html.parser")
+            for tag in inner(["script", "style"]):
+                tag.decompose()
+            collected.append(inner.get_text("\n", strip=True))
+        if sum(len(chunk) for chunk in collected) > 6000:
+            break
+
+    if not any(chunk.strip() for chunk in collected):
+        body = soup.get_text("\n", strip=True)
+        if len(body) > 200:
+            return body[:6000], (
+                "No syllabus page was linked, so I read the page you gave me instead. "
+                "Paste the syllabus text below if that is not it."
+            )
+        return "", "Nothing readable on that page. Paste the syllabus text below instead."
+
+    text = "\n".join(collected)[:8000]
+    return text, f"Found {len(candidates)} syllabus link(s) and read them."
+
+
+def extract_topics(text):
+    """Pull chapter-like lines out of a syllabus, in order, without an LLM."""
+    if not text:
+        return []
+    topics = []
+    for line in text.splitlines():
+        clean = " ".join(line.split())
+        if not clean or len(clean) > 120:
+            continue
+        if TOPIC_LINE.match(clean):
+            topics.append(clean)
+    if len(topics) >= 3:
+        return topics[:60]
+
+    # fall back to short lines that look like subject headings
+    for line in text.splitlines():
+        clean = " ".join(line.split())
+        if 3 <= len(clean) <= 60 and not clean.endswith(":"):
+            topics.append(clean)
+    return topics[:60]
+
+
+# ============================================================
 # STUDY COACH
 # ============================================================
 
@@ -326,7 +445,7 @@ def allocate_blocks(weights, slots):
     return alloc
 
 
-def rule_plan(subjects, days, hours_per_day):
+def rule_plan(subjects, days, hours_per_day, topics=None):
     """Build the plan day by day.
 
     Weights are recomputed for every day, and a subject drops out once its
@@ -335,6 +454,15 @@ def rule_plan(subjects, days, hours_per_day):
     """
     daily_minutes = max(int(hours_per_day * 60), BLOCK_MINUTES)
     slots = max(daily_minutes // BLOCK_MINUTES, 1)
+    topics = topics or []
+    topic_cursor = {"index": 0}
+
+    def next_topic():
+        if not topics:
+            return None
+        topic = topics[topic_cursor["index"] % len(topics)]
+        topic_cursor["index"] += 1
+        return topic
 
     out_days = []
     for day_index in range(days):
@@ -368,7 +496,7 @@ def rule_plan(subjects, days, hours_per_day):
                         "task": (
                         f"Revise {subject['name']} at your own pace - nothing is due"
                         if everything_done
-                        else task_for(subject, day_index, len(blocks))
+                        else (next_topic() or task_for(subject, day_index, len(blocks)))
                     ),
                     }
                 )
@@ -425,13 +553,18 @@ def focus_for(blocks, day_index, total_days, active):
     return f"{leader} first, then the rest"
 
 
-def build_plan(subjects, days, hours_per_day):
+def build_plan(subjects, days, hours_per_day, syllabus=""):
     """AI plan when Sarvam AI is configured; rule-based plan otherwise."""
     if ai_ready() and subjects:
+        syllabus_part = (
+            "\n\nUse this school syllabus, and name the actual chapters in the task field:\n"
+            + syllabus[:4000]
+            if syllabus else ""
+        )
         prompt = (
             f"{PLAN_SYSTEM}\n\nPlan the next {days} days. The student has "
             f"{hours_per_day} hours free each day. Today is {date.today().isoformat()}. "
-            f"Subjects (name, days_left, difficulty 1-3): {subjects}"
+            f"Subjects (name, days_left, difficulty 1-3): {subjects}{syllabus_part}"
         )
         try:
             data = ask_json(prompt)
@@ -440,7 +573,7 @@ def build_plan(subjects, days, hours_per_day):
                 return data
         except Exception:  # noqa: BLE001 - fall through to the rule-based plan
             pass
-    return rule_plan(subjects, days, hours_per_day)
+    return rule_plan(subjects, days, hours_per_day, topics=extract_topics(syllabus))
 
 
 # ============================================================
@@ -887,6 +1020,50 @@ def page_dashboard(user):
 def page_study_coach(user):
     hero("AI Smart Study Coach", "Tell it what you have to study. It builds the plan.")
 
+    with st.expander("Use your school's syllabus (optional)"):
+        st.caption(
+            "Give the app your school's website and it will look for the syllabus there. "
+            "Most schools do not publish one, so pasting the text is the reliable option."
+        )
+        c1, c2 = st.columns([3, 1])
+        site = c1.text_input("School website", key="school_site")
+        if c2.button("Fetch syllabus", use_container_width=True):
+            if not site.strip():
+                st.warning("Enter your school's website address first.")
+            else:
+                with st.spinner("Opening the website..."):
+                    text, message = fetch_syllabus(site.strip())
+                st.session_state["syllabus"] = {
+                    "url": site.strip(), "raw": text, "message": message,
+                }
+                st.rerun()
+
+        pasted = st.text_area(
+            "Or paste the syllabus here",
+            height=110,
+            placeholder="Chapter 1: Rational Numbers\nChapter 2: Linear Equations...",
+        )
+        if st.button("Use pasted syllabus"):
+            if len(pasted.strip()) < 20:
+                st.warning("Paste a bit more of the syllabus.")
+            else:
+                st.session_state["syllabus"] = {
+                    "url": "pasted by hand",
+                    "raw": pasted.strip(),
+                    "message": f"Using the {len(pasted.splitlines())} lines you pasted.",
+                }
+                st.rerun()
+
+        loaded = st.session_state.get("syllabus")
+        if loaded:
+            st.success(f"Syllabus loaded from {loaded['url']}")
+            st.caption(loaded["message"])
+            with st.expander("Preview what was read"):
+                st.text(loaded["raw"][:2000] or "(nothing)")
+            if st.button("Remove the syllabus"):
+                st.session_state.pop("syllabus", None)
+                st.rerun()
+
     if "subjects" not in st.session_state:
         st.session_state["subjects"] = [
             {"name": "Maths", "days_left": 2, "difficulty": 3},
@@ -927,7 +1104,10 @@ def page_study_coach(user):
             st.error("Add at least one subject first.")
         else:
             with st.spinner("Building your plan..."):
-                plan = build_plan(st.session_state["subjects"], int(days), float(hours))
+                plan = build_plan(
+                    st.session_state["subjects"], int(days), float(hours),
+                    syllabus=(st.session_state.get("syllabus") or {}).get("raw", ""),
+                )
             st.session_state["plan"] = plan
             conn = get_connection()
             conn.execute(
@@ -942,6 +1122,8 @@ def page_study_coach(user):
         source = plan.get("source", "rules")
         st.caption("Generated by Sarvam AI." if source == "sarvam"
                    else "Generated by the built-in planner (add a Sarvam AI key for model-generated plans).")
+        if (st.session_state.get("syllabus") or {}).get("raw"):
+            st.caption("Tasks follow the syllabus you loaded.")
         for day in plan["days"]:
             with st.expander(f"Day {day['day']} · {day.get('focus', '')} · {day.get('date', '')}", expanded=day["day"] == 1):
                 frame = pd.DataFrame(day["blocks"])
