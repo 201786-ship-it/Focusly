@@ -777,6 +777,13 @@ def streak_days(user_id):
 
 
 def award_minutes(user_id, submission_id, subject, ratio):
+    """Minutes are only earned for work that actually passes.
+
+    Below the pass mark the submission is recorded and scored, but it pays
+    nothing - otherwise typing anything at all would unlock screen time.
+    """
+    if ratio < PASS_MARK:
+        return 0
     streak = streak_days(user_id)
     minutes = BASE_MINUTES + round(ratio * SCORE_MINUTES) + min(streak, 7) * STREAK_MINUTES
     conn = get_connection()
@@ -1177,7 +1184,16 @@ def page_homework(user):
                 conn.close()
                 minutes = award_minutes(user["id"], submission_id, subject, result["ratio"])
 
-                st.success(f"Verified: {result['score']}/{result['max_score']} · +{minutes} minutes earned")
+                if minutes:
+                    st.success(
+                        f"Verified: {result['score']}/{result['max_score']} · "
+                        f"+{minutes} minutes earned"
+                    )
+                else:
+                    st.warning(
+                        f"Scored {result['score']}/{result['max_score']} — that is below the "
+                        f"{int(PASS_MARK * 100)}% pass mark, so no screen time is earned for this one."
+                    )
                 for line in result["feedback"]:
                     st.markdown(f"- {line}")
                 if result["needs_review"]:
@@ -1192,6 +1208,8 @@ def page_homework(user):
             "2. **Effort** — is there enough written work?\n"
             "3. **Arithmetic** — every sum you write is re-calculated, including "
             "stepped ones like `1 + 2 + 1 = 4`.\n\n"
+            "You earn screen time only at **50% or more**. Below that the work is still "
+            "checked and saved, but it pays nothing.\n\n"
             "If the score lands in the uncertain 40–60% band, it is **flagged for a teacher** "
             "who can override it. The AI assists; the teacher decides."
         )
