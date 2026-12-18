@@ -113,7 +113,11 @@ With a key, the model reads the syllabus properly and names the chapters itself.
 
 Three signals: **coverage** (does the answer address the question), **effort** (is there
 enough written work), and **arithmetic** (every sum is re-calculated, including stepped
-ones like `1 + 2 + 1 = 4`). Scores in the uncertain 40–60% band are flagged for a teacher
+ones like `1 + 2 + 1 = 4`).
+
+**You earn screen time only at 50% or more.** Below that the work is still checked, scored
+and saved, but it pays nothing — otherwise typing anything at all would unlock minutes. The
+minutes for a passing submission are `10 + (score x 20) + streak bonus`. Scores in the uncertain 40–60% band are flagged for a teacher
 who can override them. No `eval()` anywhere — sums are parsed with a regex and an
 operator table, so a photo of code cannot run anything.
 
